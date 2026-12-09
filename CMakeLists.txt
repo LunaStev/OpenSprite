@@ -3,25 +3,14 @@
 #
 # Parts of this file come from the Allegro 4.4 CMakeLists.txt
 
-# CMake setup
-if(WIN32)
-  # We need 3.4 to use manifests in the source files list for the main
-  # application target.
-  cmake_minimum_required(VERSION 3.4)
-else()
-  cmake_minimum_required(VERSION 2.6)
+cmake_minimum_required(VERSION 3.20)
+
+# Temporary compatibility for legacy dependencies.
+if(CMAKE_VERSION VERSION_GREATER_EQUAL "4.0")
+  set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 endif()
 
 enable_testing()
-
-if(COMMAND cmake_policy)
-  # CMP0003: Libraries linked via full path no longer produce linker search paths.
-  #cmake_policy(SET CMP0003 NEW)
-  if(CMAKE_MAJOR_VERSION GREATER 2)
-    # CMP0046: Old behavior to silently ignore non-existent dependencies.
-    cmake_policy(SET CMP0046 OLD)
-  endif()
-endif(COMMAND cmake_policy)
 
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING
@@ -65,7 +54,7 @@ option(USE_SHARED_PIXMAN  "Use your installed copy of pixman" off)
 option(USE_SHARED_FREETYPE "Use shared FreeType library" off)
 option(USE_SHARED_ALLEGRO4 "Use shared Allegro 4 library (without resize support)" off)
 option(ENABLE_MEMLEAK     "Enable memory-leaks detector (only for developers)" off)
-option(ENABLE_UPDATER     "Enable automatic check for updates" on)
+option(ENABLE_UPDATER     "Enable automatic check for updates" OFF)
 option(ENABLE_WEBSERVER   "Enable support to run a webserver (for HTML5 gamedev)" off)
 option(ENABLE_TESTS       "Enable the unit tests" off)
 option(ENABLE_TRIAL_MODE  "Compile the trial version" off)
@@ -145,8 +134,9 @@ set(DUKTAPE_DIR         ${CMAKE_SOURCE_DIR}/third_party/duktape)
 set(MODP_B64_DIR        ${CMAKE_SOURCE_DIR}/third_party/modp_b64)
 
 # Search in the "cmake" directory for additional CMake modules.
-list(APPEND CMAKE_MODULE_PATH ${CMAKE_CURRENT_SOURCE_DIR}/cmake)
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
+include(CheckLibraryExists)
 # Put libraries into "lib".
 set(LIBRARY_OUTPUT_PATH ${CMAKE_BINARY_DIR}/lib)
 
