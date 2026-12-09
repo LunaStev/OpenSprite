@@ -1,17 +1,26 @@
-*.a
-*.o
-*.lib
-*.obj
-*.pdb
-*.dll
-*.ilk
-*.suo
-*.exe
-*.exe.manifest
-*.log
-*.res
+# Build directories
+/build/
+/out/
+/cmake-build-*/
 
-# CMake output
-out
+# CMake generated files
+/CMakeCache.txt
+/CMakeFiles/
+/cmake_install.cmake
+/compile_commands.json
+/CTestTestfile.cmake
+/Testing/
+/CMakeUserPresets.json
 
-.idea
+# Ninja
+/.ninja_deps
+/.ninja_log
+/build.ninja
+
+# IDE
+/.idea/
+/.vs/
+
+# Python
+__pycache__/
+*.pyc
