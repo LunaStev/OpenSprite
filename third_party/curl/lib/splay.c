@@ -5,11 +5,11 @@
  *                            | (__| |_| |  _ <| |___
  *                             \___|\___/|_| \_\_____|
  *
- * Copyright (C) 1997 - 2009, Daniel Stenberg, <daniel@haxx.se>, et al.
+ * Copyright (C) Daniel Stenberg, <daniel@haxx.se>, et al.
  *
  * This software is licensed as described in the file COPYING, which
  * you should have received as part of this distribution. The terms
- * are also available at http://curl.haxx.se/docs/copyright.html.
+ * are also available at https://curl.se/docs/copyright.html.
  *
  * You may opt to use, copy, modify, merge, publish, distribute and/or sell
  * copies of the Software, and permit persons to whom the Software is
@@ -18,421 +18,375 @@
  * This software is distributed on an "AS IS" basis, WITHOUT WARRANTY OF ANY
  * KIND, either express or implied.
  *
+ * SPDX-License-Identifier: curl
+ *
  ***************************************************************************/
+#include "curl_setup.h"
 
-#include "setup.h"
-
+#include "urldata.h"
 #include "splay.h"
 
-/*
- * This macro compares two node keys i and j and returns:
- *
- *  negative value: when i is smaller than j
- *  zero          : when i is equal   to   j
- *  positive when : when i is larger  than j
- */
-#define compare(i,j) Curl_splaycomparekeys((i),(j))
+static struct Curl_tree *splay(timediff_t key,
+                               struct Curl_tree *root);
+
+#ifdef UNITTESTS
+uint32_t Curl_splayget(struct Curl_tree *node)
+{
+  DEBUGASSERT(node);
+  return node->id;
+}
+
+#endif
+
+void Curl_timeouts_init(struct Curl_timeouts *timeouts,
+                        const struct curltime *ptime_base)
+{
+  struct curltime time_base = ptime_base ? *ptime_base : curlx_now();
+  timeouts->tree = NULL;
+  timeouts->time_base_sec = time_base.tv_sec;
+}
+
+bool Curl_timeouts_has(struct Curl_easy *data)
+{
+  struct Curl_tree *node = data ? &data->state.timeouts.splaynode : NULL;
+  return node && node->registered;
+}
+
+timediff_t Curl_timeouts_offset_us(struct Curl_timeouts *timeouts,
+                                   const struct curltime *pts)
+{
+  struct curltime time_base;
+  time_base.tv_sec = timeouts->time_base_sec;
+  time_base.tv_usec = 0;
+  return curlx_ptimediff_us(pts, &time_base);
+}
+
+int Curl_timeouts_next_ms(struct Curl_timeouts *timeouts,
+                          const struct curltime *pnow,
+                          timediff_t *pexpire_offset_us,
+                          uint32_t *pmid)
+{
+  if(timeouts->tree) { /* splay the lowest key to the root */
+    timeouts->tree = splay(TIMEDIFF_T_MIN, timeouts->tree);
+  }
+
+  if(timeouts->tree) {
+    timediff_t elapsed_us = Curl_timeouts_offset_us(timeouts, pnow);
+    timediff_t delta_us = timeouts->tree->key - elapsed_us;
+    if(pmid)
+      *pmid = timeouts->tree->id;
+    if(pexpire_offset_us)
+      *pexpire_offset_us = timeouts->tree->key;
+    if(delta_us > 0) { /* expires in the future */
+      timediff_t ms = curlx_us_to_ceil_ms(delta_us);
+      return (ms > INT_MAX) ? INT_MAX : (int)ms;
+    }
+    else /* has expired */
+      return 0;
+  }
+  if(pmid)
+    *pmid = UINT32_MAX;
+  if(pexpire_offset_us)
+    *pexpire_offset_us = 0;
+  return -1;
+}
 
 /*
- * Splay using the key i (which may or may not be in the tree.) The starting
- * root is t.
+ * Splay using the key i (which may or may not be in the tree).
+ * This rotates the tree, so:
+ * - root->smaller has all nodes smaller than `key`
+ * - root->larger has all nodes larger than `key`
+ * - root->key may equal `key` or not
+ * <https://en.wikipedia.org/wiki/Splay_tree>
  */
-struct Curl_tree *Curl_splay(struct timeval i,
-                             struct Curl_tree *t)
+struct Curl_tree *splay(timediff_t key,
+                             struct Curl_tree *root)
 {
   struct Curl_tree N, *l, *r, *y;
-  long comp;
 
-  if(t == NULL)
-    return t;
+  if(!root)
+    return NULL;
   N.smaller = N.larger = NULL;
   l = r = &N;
 
-  for (;;) {
-    comp = compare(i, t->key);
-    if(comp < 0) {
-      if(t->smaller == NULL)
+  for(;;) {
+    if(key < root->key) {
+      /* key is somewhere in root->smaller branch */
+      if(!root->smaller)  /* which is empty, done */
         break;
-      if(compare(i, t->smaller->key) < 0) {
-        y = t->smaller;                           /* rotate smaller */
-        t->smaller = y->larger;
-        y->larger = t;
-        t = y;
-        if(t->smaller == NULL)
+      if(key < root->smaller->key) {
+        /* key is somewhere in root->smaller->smaller, make a "Zig step" */
+        y = root->smaller;
+        root->smaller = y->larger;
+        y->larger = root;
+        root = y;
+        if(!root->smaller)
           break;
       }
-      r->smaller = t;                               /* link smaller */
-      r = t;
-      t = t->smaller;
+      /* Making root->smaller the new root, the old root is no longer
+       * referenced. Remember it in the N tree's `r`ight/larger side.
+       * Everything in old root is smaller than what the right side
+       * of N already has, so it gets added to r->smaller. */
+      r->smaller = root;
+      r = root;
+      root = root->smaller;
     }
-    else if(comp > 0) {
-      if(t->larger == NULL)
+    else if(key > root->key) {
+      /* key is somewhere in root->larger branch */
+      if(!root->larger)  /* which is empty, done */
         break;
-      if(compare(i, t->larger->key) > 0) {
-        y = t->larger;                          /* rotate larger */
-        t->larger = y->smaller;
-        y->smaller = t;
-        t = y;
-        if(t->larger == NULL)
+      if(key > root->larger->key) {
+        /* key is somewhere in root->larger->larger, make a "Zig step" */
+        y = root->larger;
+        root->larger = y->smaller;
+        y->smaller = root;
+        root = y;
+        if(!root->larger)
           break;
       }
-      l->larger = t;                              /* link larger */
-      l = t;
-      t = t->larger;
+      /* Making root->larger the new root, the old root is no longer
+       * referenced. Remember it in the N tree's `l`eft/smaller side.
+       * Everything in old root is larger than what the left side
+       * of N already has, so it gets added to l->larger. */
+      l->larger = root;
+      l = root;
+      root = root->larger;
     }
-    else
+    else  /* exact match, root is key, done */
       break;
   }
 
-  l->larger = t->smaller;                                /* assemble */
-  r->smaller = t->larger;
-  t->smaller = N.larger;
-  t->larger = N.smaller;
+  /* Put it all together again.
+   * root->smaller has everything larger than current `l`.
+   * root->larger has everything smaller than current `r`. */
+  l->larger = root->smaller;
+  r->smaller = root->larger;
+  root->smaller = N.larger;
+  root->larger = N.smaller;
 
-  return t;
+  return root;
 }
 
-/* Insert key i into the tree t.  Return a pointer to the resulting tree or
-   NULL if something went wrong. */
-struct Curl_tree *Curl_splayinsert(struct timeval i,
-                                   struct Curl_tree *t,
-                                   struct Curl_tree *node)
+/* Insert key i into the tree t. Return a pointer to the resulting tree or
+ * NULL if something went wrong.
+ *
+ * @unittest 1309
+ */
+UNITTEST struct Curl_tree *splayinsert(timediff_t key,
+                                       struct Curl_tree *root,
+                                       struct Curl_tree *node,
+                                       uint32_t id);
+UNITTEST struct Curl_tree *splayinsert(timediff_t key,
+                                       struct Curl_tree *root,
+                                       struct Curl_tree *node,
+                                       uint32_t id)
 {
-  static struct timeval KEY_NOTUSED = {-1,-1}; /* key that will *NEVER* appear */
+  DEBUGASSERT(node);
 
-  if(node == NULL)
-    return t;
-
-  if(t != NULL) {
-    t = Curl_splay(i,t);
-    if(compare(i, t->key)==0) {
-      /* There already exists a node in the tree with the very same key. Build
-         a linked list of nodes. We make the new 'node' struct the new master
-         node and make the previous node the first one in the 'same' list. */
-
-      node->same = t;
-      node->key = i;
-      node->smaller = t->smaller;
-      node->larger = t->larger;
-
-      t->smaller = node; /* in the sub node for this same key, we use the
-                            smaller pointer to point back to the master
-                            node */
-
-      t->key = KEY_NOTUSED; /* and we set the key in the sub node to NOTUSED
-                               to quickly identify this node as a subnode */
-
-      return node; /* new root node */
+  node->key = key;
+  node->id = id;
+  node->same = NULL;
+  node->registered = TRUE;
+  if(root) {
+    root = splay(key, root);
+    DEBUGASSERT(root);
+    if(key == root->key) {
+      /* There already exists a node in the tree with the same key.
+         Append the new node to the `same` list. */
+      struct Curl_tree **panchor = &root->same;
+      while(*panchor)
+        panchor = &(*panchor)->same;
+      *panchor = node;
+      return root; /* the root node always stays the same */
     }
   }
 
-  if(t == NULL) {
+  /* node becomes the new root. Insert old root as sub-branch. */
+  if(!root) {
     node->smaller = node->larger = NULL;
   }
-  else if(compare(i, t->key) < 0) {
-    node->smaller = t->smaller;
-    node->larger = t;
-    t->smaller = NULL;
-
+  else if(key < root->key) {
+    node->smaller = root->smaller;
+    node->larger = root;
+    root->smaller = NULL;
   }
   else {
-    node->larger = t->larger;
-    node->smaller = t;
-    t->larger = NULL;
+    node->larger = root->larger;
+    node->smaller = root;
+    root->larger = NULL;
   }
-  node->key = i;
 
-  node->same = NULL; /* no identical node (yet) */
   return node;
 }
 
-#if 0
-/* Deletes 'i' from the tree if it's there (with an exact match). Returns a
-   pointer to the resulting tree.
-
-   Function not used in libcurl.
-*/
-struct Curl_tree *Curl_splayremove(struct timeval i,
-                                   struct Curl_tree *t,
-                                   struct Curl_tree **removed)
+void Curl_timeouts_add(struct Curl_timeouts *timeouts,
+                       struct Curl_easy *data,
+                       timediff_t offset_us)
 {
-  struct Curl_tree *x;
-
-  *removed = NULL; /* default to no removed */
-
-  if(t==NULL)
-    return NULL;
-
-  t = Curl_splay(i,t);
-  if(compare(i, t->key) == 0) {               /* found it */
-
-    /* FIRST! Check if there is a list with identical sizes */
-    if((x = t->same) != NULL) {
-      /* there is, pick one from the list */
-
-      /* 'x' is the new root node */
-
-      x->key = t->key;
-      x->larger = t->larger;
-      x->smaller = t->smaller;
-
-      *removed = t;
-      return x; /* new root */
-    }
-
-    if(t->smaller == NULL) {
-      x = t->larger;
-    }
-    else {
-      x = Curl_splay(i, t->smaller);
-      x->larger = t->larger;
-    }
-    *removed = t;
-
-    return x;
-  }
-  else
-    return t;                         /* It wasn't there */
+  struct Curl_tree *node = &data->state.timeouts.splaynode;
+  DEBUGASSERT(!node->registered);
+  timeouts->tree = splayinsert(offset_us, timeouts->tree,
+                               node, data->mid);
 }
-#endif
 
 /* Finds and deletes the best-fit node from the tree. Return a pointer to the
-   resulting tree.  best-fit means the node with the given or lower key */
-struct Curl_tree *Curl_splaygetbest(struct timeval i,
-                                    struct Curl_tree *t,
-                                    struct Curl_tree **removed)
+   resulting tree. best-fit means the smallest node if it is not larger than
+   the key
+
+   @unittest 1309
+*/
+UNITTEST struct Curl_tree *splaygetbest(timediff_t key,
+                                        struct Curl_tree *root,
+                                        struct Curl_tree **removed);
+UNITTEST struct Curl_tree *splaygetbest(timediff_t key,
+                                        struct Curl_tree *root,
+                                        struct Curl_tree **removed)
 {
   struct Curl_tree *x;
 
-  if(!t) {
+  if(!root) {
     *removed = NULL; /* none removed since there was no root */
     return NULL;
   }
 
-  t = Curl_splay(i,t);
-  if(compare(i, t->key) < 0) {
-    /* too big node, try the smaller chain */
-    if(t->smaller)
-      t=Curl_splay(t->smaller->key, t);
-    else {
-      /* fail */
-      *removed = NULL;
-      return t;
-    }
+  /* find smallest */
+  root = splay(TIMEDIFF_T_MIN, root);
+  DEBUGASSERT(root);
+  if(key < root->key) {
+    /* even the smallest is too big */
+    *removed = NULL;
+    return root;
   }
 
-  if(compare(i, t->key) >= 0) {               /* found it */
-    /* FIRST! Check if there is a list with identical keys */
-    x = t->same;
-    if(x) {
-      /* there is, pick one from the list */
-
-      /* 'x' is the new root node */
-
-      x->key = t->key;
-      x->larger = t->larger;
-      x->smaller = t->smaller;
-
-      *removed = t;
-      return x; /* new root */
-    }
-
-    if(t->smaller == NULL) {
-      x = t->larger;
-    }
-    else {
-      x = Curl_splay(i, t->smaller);
-      x->larger = t->larger;
-    }
-    *removed = t;
-
-    return x;
+  /* FIRST! Check if there is a list with identical keys */
+  if(root->same) {
+    x = root->same;
+    DEBUGASSERT(x->key == root->key);
+    /* 'x' becomes the new root node */
+    x->larger = root->larger;
+    x->smaller = root->smaller;
+    root->same = NULL;
+    root->registered = FALSE;
+    *removed = root;
+    return x; /* new root */
   }
-  else {
-    *removed = NULL; /* no match */
-    return t;        /* It wasn't there */
-  }
+
+  /* we splayed the tree to the smallest element, there is no smaller */
+  x = root->larger;
+  root->registered = FALSE;
+  *removed = root;
+
+  return x;
 }
 
-
-/* Deletes the very node we point out from the tree if it's there. Stores a
-   pointer to the new resulting tree in 'newroot'.
-
-   Returns zero on success and non-zero on errors! TODO: document error codes.
-   When returning error, it does not touch the 'newroot' pointer.
-
-   NOTE: when the last node of the tree is removed, there's no tree left so
-   'newroot' will be made to point to NULL.
-*/
-int Curl_splayremovebyaddr(struct Curl_tree *t,
-                           struct Curl_tree *removenode,
-                           struct Curl_tree **newroot)
+bool Curl_timeouts_remove_expired(struct Curl_timeouts *timeouts,
+                                  const struct curltime *ts,
+                                  uint32_t *pmid)
 {
-  static struct timeval KEY_NOTUSED = {-1,-1}; /* key that will *NEVER* appear */
+  if(timeouts->tree) {
+    struct Curl_tree *t = NULL;
+    timediff_t elapsed_us = Curl_timeouts_offset_us(timeouts, ts);
+    timeouts->tree = splaygetbest(elapsed_us, timeouts->tree, &t);
+    if(t) {
+      *pmid = t->id;
+      return TRUE;
+    }
+  }
+  *pmid = UINT32_MAX;
+  return FALSE;
+}
+
+/* Deletes the node we point out from the tree if it is there. Stores a
+ * pointer to the new resulting tree in 'newroot'.
+ *
+ * Returns zero on success and non-zero on errors!
+ * When returning error, it does not touch the 'newroot' pointer.
+ *
+ * NOTE: when the last node of the tree is removed, there is no tree left so
+ * 'newroot' will be made to point to NULL.
+ *
+ * @unittest 1309
+ */
+UNITTEST int splayremove(struct Curl_tree *root,
+                         struct Curl_tree *removenode,
+                         struct Curl_tree **newroot);
+UNITTEST int splayremove(struct Curl_tree *root,
+                         struct Curl_tree *removenode,
+                         struct Curl_tree **newroot)
+{
   struct Curl_tree *x;
 
-  if(!t || !removenode)
+  if(!root)
     return 1;
 
-  if(compare(KEY_NOTUSED, removenode->key) == 0) {
-    /* Key set to NOTUSED means it is a subnode within a 'same' linked list
-       and thus we can unlink it easily. The 'smaller' link of a subnode
-       links to the parent node. */
-    if(removenode->smaller == NULL)
-      return 3;
-
-    removenode->smaller->same = removenode->same;
-    if(removenode->same)
-      removenode->same->smaller = removenode->smaller;
-
-    /* Ensures that double-remove gets caught. */
-    removenode->smaller = NULL;
-
-    /* voila, we're done! */
-    *newroot = t; /* return the same root */
-    return 0;
-  }
-
-  t = Curl_splay(removenode->key, t);
-
-  /* First make sure that we got the same root node as the one we want
-     to remove, as otherwise we might be trying to remove a node that
-     isn't actually in the tree.
-
-     We cannot just compare the keys here as a double remove in quick
-     succession of a node with key != KEY_NOTUSED && same != NULL
-     could return the same key but a different node. */
-  if(t != removenode)
+  DEBUGASSERT(removenode);
+  if(!removenode->registered)
     return 2;
 
-  /* Check if there is a list with identical sizes, as then we're trying to
-     remove the root node of a list of nodes with identical keys. */
-  x = t->same;
-  if(x) {
-    /* 'x' is the new root node, we just make it use the root node's
-       smaller/larger links */
+  root = splay(removenode->key, root);
+  DEBUGASSERT(root);
 
-    x->key = t->key;
-    x->larger = t->larger;
-    x->smaller = t->smaller;
+  /* First make sure that we got the same root key as the one we want
+     to remove, as otherwise we might be trying to remove a node that
+     is not actually in the tree. */
+  if(root->key != removenode->key) {
+    DEBUGASSERT(0);
+    return 2;
+  }
+
+  if(root != removenode) {
+    /* Should be in the root->same list then */
+    struct Curl_tree **panchor;
+    for(panchor = &root->same; *panchor; panchor = &(*panchor)->same) {
+      if(*panchor == removenode) {
+        *panchor = removenode->same;
+        removenode->same = NULL;
+        removenode->registered = FALSE;
+        *newroot = root;
+        return 0;
+      }
+    }
+    /* not found in same list, error */
+    DEBUGASSERT(0);
+    return 2;
+  }
+  /* removing the root node */
+  if(root->same) {
+    /* 'x' is the new root node, we make it use the root node's
+       smaller/larger links */
+    x = root->same;
+    x->larger = root->larger;
+    x->smaller = root->smaller;
+    root->same = NULL;
   }
   else {
     /* Remove the root node */
-    if(t->smaller == NULL)
-      x = t->larger;
+    if(!root->smaller)
+      x = root->larger;
     else {
-      x = Curl_splay(removenode->key, t->smaller);
-      x->larger = t->larger;
+      x = splay(removenode->key, root->smaller);
+      DEBUGASSERT(x);
+      x->larger = root->larger;
     }
   }
-
-  *newroot = x; /* store new root pointer */
-
+  removenode->registered = FALSE;
+  *newroot = x; /* return new root */
   return 0;
 }
 
+bool Curl_timeouts_remove(struct Curl_timeouts *timeouts,
+                          struct Curl_easy *data)
+{
+  struct Curl_tree *node = &data->state.timeouts.splaynode;
+  if(node->registered) {
+    int rc = splayremove(timeouts->tree, node, &timeouts->tree);
 #ifdef DEBUGBUILD
-
-void Curl_splayprint(struct Curl_tree * t, int d, char output)
-{
-  struct Curl_tree *node;
-  int i;
-  int count;
-  if(t == NULL)
-    return;
-
-  Curl_splayprint(t->larger, d+1, output);
-  for (i=0; i<d; i++)
-    if(output)
-      fprintf(stderr, "  ");
-
-  if(output) {
-#ifdef TEST_SPLAY
-    fprintf(stderr, "%ld[%d]", (long)t->key.tv_usec, i);
-#else
-    fprintf(stderr, "%ld.%ld[%d]", (long)t->key.tv_sec, (long)t->key.tv_usec, i);
-#endif
-  }
-
-  for(count=0, node = t->same; node; node = node->same, count++)
-    ;
-
-  if(output) {
-    if(count)
-      fprintf(stderr, " [%d more]\n", count);
-    else
-      fprintf(stderr, "\n");
-  }
-
-  Curl_splayprint(t->smaller, d+1, output);
-}
-#endif
-
-#ifdef TEST_SPLAY
-
-/*#define TEST2 */
-#define MAX 50
-#define TEST2
-
-/* A sample use of these functions.  Start with the empty tree, insert some
-   stuff into it, and then delete it */
-int main(int argc, argv_item_t argv[])
-{
-  struct Curl_tree *root, *t;
-  void *ptrs[MAX];
-  int adds=0;
-  int rc;
-
-  static const long sizes[]={
-    50, 60, 50, 100, 60, 200, 120, 300, 400, 200, 256, 122, 60, 120, 200, 300,
-    220, 80, 90, 50, 100, 60, 200, 120, 300, 400, 200, 256, 122, 60, 120, 200,
-    300, 220, 80, 90, 50, 100, 60, 200, 120, 300, 400, 200, 256, 122, 60, 120,
-    200, 300, 220, 80, 90};
-  int i;
-  root = NULL;              /* the empty tree */
-
-  for (i = 0; i < MAX; i++) {
-    struct timeval key;
-    ptrs[i] = t = malloc(sizeof(struct Curl_tree));
-    if(!t) {
-      puts("out of memory!");
-      return 0;
-    }
-
-    key.tv_sec = 0;
-#ifdef TEST2
-    key.tv_usec = sizes[i];
-#elif defined(TEST1)
-    key.tv_usec = (541*i)%1023;
-#elif defined(TEST3)
-    key.tv_usec = 100;
-#endif
-
-    t->payload = (void *)key.tv_usec; /* for simplicity */
-    root = Curl_splayinsert(key, root, t);
-  }
-
-#if 0
-  puts("Result:");
-  Curl_splayprint(root, 0, 1);
-#endif
-
-#if 1
-  for (i = 0; i < MAX; i++) {
-    int rem = (i+7)%MAX;
-    struct Curl_tree *r;
-    printf("Tree look:\n");
-    Curl_splayprint(root, 0, 1);
-    printf("remove pointer %d, payload %ld\n", rem,
-           (long)((struct Curl_tree *)ptrs[rem])->payload);
-    rc = Curl_splayremovebyaddr(root, (struct Curl_tree *)ptrs[rem], &root);
     if(rc)
-      /* failed! */
-      printf("remove %d failed!\n", rem);
-  }
+      curl_mfprintf(stderr, "Internal error removing splay node = %d\n", rc);
+#else
+    (void)rc;
 #endif
-
-  return 0;
+    return TRUE;
+  }
+  return FALSE;
 }
-
-#endif /* TEST_SPLAY */

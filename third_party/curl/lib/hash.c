@@ -5,11 +5,11 @@
  *                            | (__| |_| |  _ <| |___
  *                             \___|\___/|_| \_\_____|
  *
- * Copyright (C) 1998 - 2009, Daniel Stenberg, <daniel@haxx.se>, et al.
+ * Copyright (C) Daniel Stenberg, <daniel@haxx.se>, et al.
  *
  * This software is licensed as described in the file COPYING, which
  * you should have received as part of this distribution. The terms
- * are also available at http://curl.haxx.se/docs/copyright.html.
+ * are also available at https://curl.se/docs/copyright.html.
  *
  * You may opt to use, copy, modify, merge, publish, distribute and/or sell
  * copies of the Software, and permit persons to whom the Software is
@@ -18,322 +18,493 @@
  * This software is distributed on an "AS IS" basis, WITHOUT WARRANTY OF ANY
  * KIND, either express or implied.
  *
+ * SPDX-License-Identifier: curl
+ *
  ***************************************************************************/
+#include "curl_setup.h"
 
-#include "setup.h"
-
-#include <string.h>
-#include <stdlib.h>
+#include <stddef.h> /* for offsetof() */
 
 #include "hash.h"
-#include "llist.h"
+#include "rand.h"
 
-#define _MPRINTF_REPLACE /* use our functions only */
-#include <curl/mprintf.h>
-
-#include "curl_memory.h"
-/* The last #include file should be: */
-#include "memdebug.h"
-
-static void
-hash_element_dtor(void *user, void *element)
-{
-  struct curl_hash *h = (struct curl_hash *) user;
-  struct curl_hash_element *e = (struct curl_hash_element *) element;
-
-  if(e->key)
-    free(e->key);
-
-  if(e->ptr)
-    h->dtor(e->ptr);
-
-  free(e);
-}
-
-/* return 1 on error, 0 is fine */
-int
-Curl_hash_init(struct curl_hash *h,
-               int slots,
-               hash_function hfunc,
-               comp_function comparator,
-               curl_hash_dtor dtor)
-{
-  int i;
-
-  if(!slots || !hfunc || !comparator ||!dtor) {
-    return 1; /* failure */
-  }
-
-  h->hash_func = hfunc;
-  h->comp_func = comparator;
-  h->dtor = dtor;
-  h->size = 0;
-  h->slots = slots;
-
-  h->table = malloc(slots * sizeof(struct curl_llist *));
-  if(h->table) {
-    for (i = 0; i < slots; ++i) {
-      h->table[i] = Curl_llist_alloc((curl_llist_dtor) hash_element_dtor);
-      if(!h->table[i]) {
-        while(i--)
-          Curl_llist_destroy(h->table[i], NULL);
-        free(h->table);
-        return 1; /* failure */
-      }
-    }
-    return 0; /* fine */
-  }
-  else
-    return 1; /* failure */
-}
-
-struct curl_hash *
-Curl_hash_alloc(int slots,
-                hash_function hfunc,
-                comp_function comparator,
-                curl_hash_dtor dtor)
-{
-  struct curl_hash *h;
-
-  if(!slots || !hfunc || !comparator ||!dtor) {
-    return NULL; /* failure */
-  }
-
-  h = malloc(sizeof(struct curl_hash));
-  if(h) {
-    if(Curl_hash_init(h, slots, hfunc, comparator, dtor)) {
-      /* failure */
-      free(h);
-      h = NULL;
-    }
-  }
-
-  return h;
-}
-
-
-
-static struct curl_hash_element *
-mk_hash_element(const void *key, size_t key_len, const void *p)
-{
-  struct curl_hash_element *he = malloc(sizeof(struct curl_hash_element));
-
-  if(he) {
-    void *dupkey = malloc(key_len);
-    if(dupkey) {
-      /* copy the key */
-      memcpy(dupkey, key, key_len);
-
-      he->key = dupkey;
-      he->key_len = key_len;
-      he->ptr = (void *) p;
-    }
-    else {
-      /* failed to duplicate the key, free memory and fail */
-      free(he);
-      he = NULL;
-    }
-  }
-  return he;
-}
-
-#define FETCH_LIST(x,y,z) x->table[x->hash_func(y, z, x->slots)]
-
-/* Insert the data in the hash. If there already was a match in the hash,
-   that data is replaced. */
-void *
-Curl_hash_add(struct curl_hash *h, void *key, size_t key_len, void *p)
-{
-  struct curl_hash_element  *he;
-  struct curl_llist_element *le;
-  struct curl_llist *l = FETCH_LIST (h, key, key_len);
-
-  for (le = l->head; le; le = le->next) {
-    he = (struct curl_hash_element *) le->ptr;
-    if(h->comp_func(he->key, he->key_len, key, key_len)) {
-      Curl_llist_remove(l, le, (void *)h);
-      --h->size;
-      break;
-    }
-  }
-
-  he = mk_hash_element(key, key_len, p);
-  if(he) {
-    if(Curl_llist_insert_next(l, l->tail, he)) {
-      ++h->size;
-      return p; /* return the new entry */
-    }
-    /*
-     * Couldn't insert it, destroy the 'he' element and the key again. We
-     * don't call hash_element_dtor() since that would also call the
-     * "destructor" for the actual data 'p'. When we fail, we shall not touch
-     * that data.
-     */
-    free(he->key);
-    free(he);
-  }
-
-  return NULL; /* failure */
-}
-
-/* remove the identified hash entry, returns non-zero on failure */
-int Curl_hash_delete(struct curl_hash *h, void *key, size_t key_len)
-{
-  struct curl_llist_element *le;
-  struct curl_hash_element  *he;
-  struct curl_llist *l = FETCH_LIST(h, key, key_len);
-
-  for (le = l->head; le; le = le->next) {
-    he = le->ptr;
-    if(h->comp_func(he->key, he->key_len, key, key_len)) {
-      Curl_llist_remove(l, le, (void *) h);
-      return 0;
-    }
-  }
-  return 1;
-}
-
-void *
-Curl_hash_pick(struct curl_hash *h, void *key, size_t key_len)
-{
-  struct curl_llist_element *le;
-  struct curl_hash_element  *he;
-  struct curl_llist *l = FETCH_LIST(h, key, key_len);
-
-  for (le = l->head; le; le = le->next) {
-    he = le->ptr;
-    if(h->comp_func(he->key, he->key_len, key, key_len)) {
-      return he->ptr;
-    }
-  }
-
-  return NULL;
-}
-
-#if defined(DEBUGBUILD) && defined(AGGRESIVE_TEST)
-void
-Curl_hash_apply(curl_hash *h, void *user,
-                void (*cb)(void *user, void *ptr))
-{
-  struct curl_llist_element  *le;
-  int                  i;
-
-  for (i = 0; i < h->slots; ++i) {
-    for (le = (h->table[i])->head;
-         le;
-         le = le->next) {
-      curl_hash_element *el = le->ptr;
-      cb(user, el->ptr);
-    }
-  }
-}
+/* random patterns for API verification */
+#ifdef DEBUGBUILD
+#define HASHINIT 0x7017e781
+#define ITERINIT 0x5FEDCBA9
 #endif
 
-void
-Curl_hash_clean(struct curl_hash *h)
+
+typedef size_t (*hash_function)(const void *key,
+                                size_t key_length,
+                                size_t slots_num);
+
+typedef size_t (*comp_function)(const void *key1,
+                                size_t key1_len,
+                                const void *key2,
+                                size_t key2_len);
+
+/* Curl_hash stores its type in a uint8_t. */
+typedef char hash_types_fit_uint8[
+  ((CURL_HASH_TYPE_LAST - 1) <= UINT8_MAX) ? 1 : -1];
+
+struct hash_functions {
+  hash_function hash;
+  comp_function compare;
+};
+
+/* set at global init, read-only afterwards */
+static size_t hash_seed;
+
+CURLcode Curl_hash_global_init(void)
 {
-  int i;
+  static bool seeded;
+  unsigned char buf[sizeof(size_t)];
+  size_t seed = 0;
+  size_t i;
+  CURLcode result;
 
-  for (i = 0; i < h->slots; ++i) {
-    Curl_llist_destroy(h->table[i], (void *) h);
-    h->table[i] = NULL;
-  }
+  if(seeded)
+    return CURLE_OK;
 
-  free(h->table);
+  result = Curl_rand_bytes(NULL,
+#ifdef DEBUGBUILD
+                           FALSE,
+#endif
+                           buf, sizeof(buf));
+  if(result)
+    return result;
+
+  for(i = 0; i < sizeof(buf); i++)
+    seed = (seed << 8) | buf[i];
+
+  hash_seed = seed ? seed : 1;
+  seeded = TRUE;
+  return CURLE_OK;
 }
 
-void
-Curl_hash_clean_with_criterium(struct curl_hash *h, void *user,
-                               int (*comp)(void *, void *))
+/* @unittest 1603
+ */
+UNITTEST size_t hash_str_seeded(const void *key, size_t key_length,
+                                size_t slots_num, size_t seed);
+UNITTEST size_t hash_str_seeded(const void *key, size_t key_length,
+                                size_t slots_num, size_t seed)
 {
-  struct curl_llist_element *le;
-  struct curl_llist_element *lnext;
-  struct curl_llist *list;
-  int i;
-
-  for (i = 0; i < h->slots; ++i) {
-    list = h->table[i];
-    le = list->head; /* get first list entry */
-    while(le) {
-      struct curl_hash_element *he = le->ptr;
-      lnext = le->next;
-      /* ask the callback function if we shall remove this entry or not */
-      if(comp(user, he->ptr)) {
-        Curl_llist_remove(list, le, (void *) h);
-        --h->size; /* one less entry in the hash now */
-      }
-      le = lnext;
-    }
-  }
-}
-
-void
-Curl_hash_destroy(struct curl_hash *h)
-{
-  if(!h)
-    return;
-
-  Curl_hash_clean(h);
-
-  free(h);
-}
-
-size_t Curl_hash_str(void* key, size_t key_length, size_t slots_num)
-{
-  const char* key_str = (const char *) key;
+  const char *key_str = (const char *)key;
   const char *end = key_str + key_length;
-  unsigned long h = 5381;
+  size_t h = 5381 ^ seed;
 
   while(key_str < end) {
+    size_t j = (size_t)*key_str++;
     h += h << 5;
-    h ^= (unsigned long) *key_str++;
+    h ^= j;
   }
 
   return (h % slots_num);
 }
 
-size_t Curl_str_key_compare(void*k1, size_t key1_len, void*k2, size_t key2_len)
+/* @unittest 1603
+ */
+UNITTEST size_t hash_str(const void *key, size_t key_length, size_t slots_num);
+UNITTEST size_t hash_str(const void *key, size_t key_length, size_t slots_num)
 {
-  char *key1 = (char *)k1;
-  char *key2 = (char *)k2;
+  return hash_str_seeded(key, key_length, slots_num, hash_seed);
+}
 
-  if(key1_len == key2_len &&
-      *key1 == *key2 &&
-      memcmp(key1, key2, key1_len) == 0) {
-    return 1;
-  }
+/* Avoid treating the variable-length key[1] as a one-byte object. */
+static char *hash_elem_key(struct Curl_hash_element *he)
+{
+  return (char *)he + offsetof(struct Curl_hash_element, key);
+}
 
-  return 0;
+static size_t hash_socket(const void *key, size_t key_length,
+                          size_t slots_num)
+{
+  curl_socket_t socket;
+
+  DEBUGASSERT(key_length == sizeof(socket));
+  if(key_length != sizeof(socket))
+    return 0;
+  memcpy(&socket, key, sizeof(socket));
+  return (size_t)(socket % (curl_socket_t)slots_num);
+}
+
+static size_t compare_socket(const void *key1, size_t key1_len,
+                             const void *key2, size_t key2_len)
+{
+  curl_socket_t socket1;
+  curl_socket_t socket2;
+
+  if((key1_len != sizeof(socket1)) || (key2_len != sizeof(socket2)))
+    return 0;
+  memcpy(&socket1, key1, sizeof(socket1));
+  memcpy(&socket2, key2, sizeof(socket2));
+  return socket1 == socket2;
+}
+
+static size_t compare_bytes(const void *key1, size_t key1_len,
+                            const void *key2, size_t key2_len)
+{
+  return (key1_len == key2_len) && !memcmp(key1, key2, key1_len);
+}
+
+static const struct hash_functions hash_functions[] = {
+  { hash_str, compare_bytes },
+  { hash_socket, compare_socket }
+};
+
+static const struct hash_functions *hash_get_functions(uint8_t type)
+{
+  DEBUGASSERT(CURL_ARRAYSIZE(hash_functions) == CURL_HASH_TYPE_LAST);
+  if((unsigned int)type >= CURL_HASH_TYPE_LAST)
+    type = CURL_HASH_TYPE_BYTES;
+  return &hash_functions[type];
+}
+
+static bool hash_key_is_valid(uint8_t type, size_t key_len)
+{
+  return (type == CURL_HASH_TYPE_BYTES) ||
+    ((type == CURL_HASH_TYPE_SOCKET) &&
+     (key_len == sizeof(curl_socket_t)));
 }
 
 #if 0 /* useful function for debugging hashes and their contents */
-void Curl_hash_print(struct curl_hash *h,
-                     void (*func)(void *))
+void Curl_hash_print(struct Curl_hash *h, void (*func)(void *))
 {
-  int i;
-  struct curl_llist_element *le;
-  struct curl_llist *list;
-  struct curl_hash_element  *he;
+  struct Curl_hash_iterator iter;
+  struct Curl_hash_element *he;
+  size_t last_index = UINT_MAX;
+
   if(!h)
     return;
 
-  fprintf(stderr, "=Hash dump=\n");
+  curl_mfprintf(stderr, "=Hash dump=\n");
 
-  for (i = 0; i < h->slots; i++) {
-    list = h->table[i];
-    le = list->head; /* get first list entry */
-    if(le) {
-      fprintf(stderr, "index %d:", i);
-      while(le) {
-        he = le->ptr;
-        if(func)
-          func(he->ptr);
-        else
-          fprintf(stderr, " [%p]", he->ptr);
-        le = le->next;
+  Curl_hash_start_iterate(h, &iter);
+
+  he = Curl_hash_next_element(&iter);
+  while(he) {
+    if(iter.slot_index != last_index) {
+      curl_mfprintf(stderr, "index %d:", (int)iter.slot_index);
+      if(last_index != UINT_MAX) {
+        curl_mfprintf(stderr, "\n");
       }
-      fprintf(stderr, "\n");
+      last_index = iter.slot_index;
+    }
+
+    if(func)
+      func(he->ptr);
+    else
+      curl_mfprintf(stderr, " [key=%.*s, he=%p, ptr=%p]",
+                    (int)he->key_len, hash_elem_key(he),
+                    (void *)he, (void *)he->ptr);
+
+    he = Curl_hash_next_element(&iter);
+  }
+  curl_mfprintf(stderr, "\n");
+}
+#endif
+
+/* Initializes a hash structure.
+ *
+ * @unittest: 1602
+ * @unittest: 1603
+ */
+void Curl_hash_init(struct Curl_hash *h,
+                    size_t slots,
+                    Curl_hash_type type,
+                    Curl_hash_dtor dtor)
+{
+  DEBUGASSERT(h);
+  DEBUGASSERT(slots);
+  DEBUGASSERT((unsigned int)type < CURL_HASH_TYPE_LAST);
+  DEBUGASSERT(dtor);
+
+  h->table = NULL;
+  h->dtor = dtor;
+  h->size = 0;
+  h->slots = slots;
+  h->type = (uint8_t)type;
+#ifdef DEBUGBUILD
+  h->init = HASHINIT;
+#endif
+}
+
+static struct Curl_hash_element *hash_elem_create(const void *key,
+                                                  size_t key_len,
+                                                  void *p,
+                                                  Curl_hash_elem_dtor dtor)
+{
+  struct Curl_hash_element *he;
+
+  /* allocate the struct plus memory after it to store the key */
+  he = curlx_malloc(sizeof(struct Curl_hash_element) + key_len);
+  if(he) {
+    he->next = NULL;
+    /* copy the key */
+    memcpy(hash_elem_key(he), key, key_len);
+    he->key_len = key_len;
+    he->ptr = p;
+    he->dtor = dtor;
+  }
+  return he;
+}
+
+static void hash_elem_clear_ptr(struct Curl_hash *h,
+                                struct Curl_hash_element *he)
+{
+  DEBUGASSERT(h);
+  DEBUGASSERT(he);
+  if(he->ptr) {
+    if(he->dtor)
+      he->dtor(hash_elem_key(he), he->key_len, he->ptr);
+    else
+      h->dtor(he->ptr);
+    he->ptr = NULL;
+  }
+}
+
+static void hash_elem_destroy(struct Curl_hash *h,
+                              struct Curl_hash_element *he)
+{
+  hash_elem_clear_ptr(h, he);
+  curlx_free(he);
+}
+
+static void hash_elem_unlink(struct Curl_hash *h,
+                             struct Curl_hash_element **he_anchor,
+                             struct Curl_hash_element *he)
+{
+  *he_anchor = he->next;
+  --h->size;
+}
+
+static void hash_elem_link(struct Curl_hash *h,
+                           struct Curl_hash_element **he_anchor,
+                           struct Curl_hash_element *he)
+{
+  he->next = *he_anchor;
+  *he_anchor = he;
+  ++h->size;
+}
+
+void *Curl_hash_add2(struct Curl_hash *h,
+                     const void *key, size_t key_len, void *p,
+                     Curl_hash_elem_dtor dtor)
+{
+  const struct hash_functions *functions;
+  struct Curl_hash_element *he, **slot;
+
+  DEBUGASSERT(h);
+  DEBUGASSERT(h->slots);
+  DEBUGASSERT(h->init == HASHINIT);
+  if(!hash_key_is_valid(h->type, key_len))
+    return NULL;
+  if(!h->table) {
+    h->table = curlx_calloc(h->slots, sizeof(struct Curl_hash_element *));
+    if(!h->table)
+      return NULL; /* OOM */
+  }
+
+  functions = hash_get_functions(h->type);
+  slot = &h->table[functions->hash(key, key_len, h->slots)];
+  for(he = *slot; he; he = he->next) {
+    if(functions->compare(hash_elem_key(he), he->key_len, key, key_len)) {
+      /* existing key entry, overwrite by clearing old pointer */
+      hash_elem_clear_ptr(h, he);
+      he->ptr = p;
+      he->dtor = dtor;
+      return p;
+    }
+  }
+
+  he = hash_elem_create(key, key_len, p, dtor);
+  if(!he)
+    return NULL; /* OOM */
+
+  hash_elem_link(h, slot, he);
+  return p; /* return the new entry */
+}
+
+/* Insert the data in the hash. If there already was a match in the hash, that
+ * data is replaced. This function also "lazily" allocates the table if
+ * needed, as it is not done in the _init function (anymore).
+ *
+ * @unittest: 1305
+ * @unittest: 1602
+ * @unittest: 1603
+ */
+void *Curl_hash_add(struct Curl_hash *h,
+                    const void *key, size_t key_len, void *p)
+{
+  return Curl_hash_add2(h, key, key_len, p, NULL);
+}
+
+/* Remove the identified hash entry.
+ * Returns non-zero on failure.
+ *
+ * @unittest: 1603
+ */
+int Curl_hash_delete(struct Curl_hash *h, const void *key, size_t key_len)
+{
+  const struct hash_functions *functions;
+
+  DEBUGASSERT(h);
+  DEBUGASSERT(h->slots);
+  DEBUGASSERT(h->init == HASHINIT);
+  if(!hash_key_is_valid(h->type, key_len))
+    return 1;
+  if(h->table) {
+    struct Curl_hash_element *he, **he_anchor;
+
+    functions = hash_get_functions(h->type);
+    he_anchor = &h->table[functions->hash(key, key_len, h->slots)];
+    while(*he_anchor) {
+      he = *he_anchor;
+      if(functions->compare(hash_elem_key(he), he->key_len, key, key_len)) {
+        hash_elem_unlink(h, he_anchor, he);
+        hash_elem_destroy(h, he);
+        return 0;
+      }
+      he_anchor = &he->next;
+    }
+  }
+  return 1;
+}
+
+/* Retrieves a hash element.
+ *
+ * @unittest: 1603
+ */
+void *Curl_hash_pick(struct Curl_hash *h, const void *key, size_t key_len)
+{
+  const struct hash_functions *functions;
+
+  DEBUGASSERT(h);
+  DEBUGASSERT(h->init == HASHINIT);
+  if(!hash_key_is_valid(h->type, key_len))
+    return NULL;
+  if(h->table) {
+    struct Curl_hash_element *he;
+    DEBUGASSERT(h->slots);
+    functions = hash_get_functions(h->type);
+    he = h->table[functions->hash(key, key_len, h->slots)];
+    while(he) {
+      if(functions->compare(hash_elem_key(he), he->key_len, key, key_len)) {
+        return he->ptr;
+      }
+      he = he->next;
+    }
+  }
+  return NULL;
+}
+
+/* Destroys all the entries in the given hash and resets its attributes,
+ * prepping the given hash for [static|dynamic] deallocation.
+ *
+ * @unittest: 1305
+ * @unittest: 1602
+ * @unittest: 1603
+ */
+void Curl_hash_destroy(struct Curl_hash *h)
+{
+  DEBUGASSERT(h->init == HASHINIT);
+  if(h->table) {
+    Curl_hash_clean(h);
+    curlx_safefree(h->table);
+  }
+  DEBUGASSERT(h->size == 0);
+  h->slots = 0;
+}
+
+/* Removes all the entries in the given hash.
+ *
+ * @unittest: 1602
+ */
+void Curl_hash_clean(struct Curl_hash *h)
+{
+  if(h && h->table) {
+    struct Curl_hash_element *he, **he_anchor;
+    size_t i;
+    DEBUGASSERT(h->init == HASHINIT);
+    for(i = 0; i < h->slots; ++i) {
+      he_anchor = &h->table[i];
+      while(*he_anchor) {
+        he = *he_anchor;
+        hash_elem_unlink(h, he_anchor, he);
+        hash_elem_destroy(h, he);
+      }
     }
   }
 }
+
+size_t Curl_hash_count(struct Curl_hash *h)
+{
+  DEBUGASSERT(h->init == HASHINIT);
+  return h->size;
+}
+
+/* Cleans all entries that pass the comp function criteria. */
+void Curl_hash_clean_with_criterium(struct Curl_hash *h, void *user,
+                                    int (*comp)(void *, void *))
+{
+  size_t i;
+
+  if(!h || !h->table)
+    return;
+
+  DEBUGASSERT(h->init == HASHINIT);
+  for(i = 0; i < h->slots; ++i) {
+    struct Curl_hash_element *he, **he_anchor = &h->table[i];
+    while(*he_anchor) {
+      /* ask the callback function if we shall remove this entry or not */
+      if(!comp || comp(user, (*he_anchor)->ptr)) {
+        he = *he_anchor;
+        hash_elem_unlink(h, he_anchor, he);
+        hash_elem_destroy(h, he);
+      }
+      else
+        he_anchor = &(*he_anchor)->next;
+    }
+  }
+}
+
+void Curl_hash_start_iterate(struct Curl_hash *hash,
+                             struct Curl_hash_iterator *iter)
+{
+  DEBUGASSERT(hash->init == HASHINIT);
+  iter->hash = hash;
+  iter->slot_index = 0;
+  iter->current = NULL;
+#ifdef DEBUGBUILD
+  iter->init = ITERINIT;
 #endif
+}
+
+struct Curl_hash_element *Curl_hash_next_element(
+  struct Curl_hash_iterator *iter)
+{
+  struct Curl_hash *h;
+  DEBUGASSERT(iter->init == ITERINIT);
+  h = iter->hash;
+  if(!h->table)
+    return NULL; /* empty hash, nothing to return */
+
+  /* Get the next element in the current list, if any */
+  if(iter->current)
+    iter->current = iter->current->next;
+
+  /* If we have reached the end of the list, find the next one */
+  if(!iter->current) {
+    size_t i;
+    for(i = iter->slot_index; i < h->slots; i++) {
+      if(h->table[i]) {
+        iter->current = h->table[i];
+        iter->slot_index = i + 1;
+        break;
+      }
+    }
+  }
+
+  return iter->current;
+}

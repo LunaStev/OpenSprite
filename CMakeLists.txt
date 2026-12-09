@@ -10,7 +10,12 @@ project(OpenSprite
         LANGUAGES C CXX
 )
 
-# Language standards
+# C standard
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS ON)
+
+# C++ standard
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -168,10 +173,6 @@ if(MSVC_VERSION EQUAL 1700)
   add_definitions(-D_VARIADIC_MAX=10)
 endif()
 
-if(NOT USE_SHARED_CURL)
-  set(CURL_STATICLIB ON BOOL)
-endif()
-
 # zlib
 if(USE_SHARED_ZLIB)
   find_package(ZLIB REQUIRED)
@@ -272,10 +273,10 @@ endif()
 if(USE_SHARED_CURL)
   find_package(CURL REQUIRED)
 else()
-  set(CURL_LIBRARIES libcurl)
-  set(CURL_INCLUDE_DIRS ${CURL_DIR}/include)
+  set(CURL_STATICLIB ON)
 endif()
-include_directories(${CURL_INCLUDE_DIRS})
+
+set(CURL_LIBRARIES CURL::libcurl)
 
 # simpleini
 include_directories(${SIMPLEINI_DIR})
