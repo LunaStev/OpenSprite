@@ -12,4 +12,6 @@
 *.res
 
 # CMake output
-build
+out
+
+.idea
