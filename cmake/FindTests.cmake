@@ -5,9 +5,6 @@ function(find_tests dir dependencies)
   file(GLOB tests ${CMAKE_CURRENT_SOURCE_DIR}/${dir}/*_tests.cpp)
   list(REMOVE_AT ARGV 0)
 
-  # Add gtest include directory so we can #include <gtest/gtest.h> in tests source code
-  include_directories(${CMAKE_SOURCE_DIR}/third_party/gtest/include)
-
   # See if the test is linked with "she" library.
   list(FIND dependencies she link_with_she)
   if(link_with_she)
@@ -26,8 +23,13 @@ function(find_tests dir dependencies)
         PROPERTIES LINK_FLAGS -ENTRY:"mainCRTStartup")
     endif()
 
-    target_link_libraries(${testname} gtest ${ARGV} ${PLATFORM_LIBS})
-
+    target_link_libraries(
+            ${testname}
+            PRIVATE
+            GTest::gtest
+            ${ARGV}
+            ${PLATFORM_LIBS}
+    )
     if(extra_definitions)
       set_target_properties(${testname}
         PROPERTIES COMPILE_FLAGS ${extra_definitions})

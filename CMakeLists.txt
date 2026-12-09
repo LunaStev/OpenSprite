@@ -3,28 +3,41 @@
 #
 # Parts of this file come from the Allegro 4.4 CMakeLists.txt
 
-cmake_minimum_required(VERSION 3.20)
+cmake_minimum_required(VERSION 3.25)
+
+project(OpenSprite
+        VERSION 0.1.0
+        LANGUAGES C CXX
+)
+
+# Language standards
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+# Generate compilation database
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+# Default build configuration
+if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo
+          CACHE STRING "Build type" FORCE
+  )
+endif()
+
+set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS
+        Debug
+        Release
+        RelWithDebInfo
+        MinSizeRel
+)
+
+set(BUILD_SHARED_LIBS OFF)
 
 # Temporary compatibility for legacy dependencies.
-if(CMAKE_VERSION VERSION_GREATER_EQUAL "4.0")
-  set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
-endif()
+set(CMAKE_POLICY_VERSION_MINIMUM 3.5)
 
-enable_testing()
-
-if(NOT CMAKE_BUILD_TYPE)
-  set(CMAKE_BUILD_TYPE RelWithDebInfo CACHE STRING
-      "Choose the type of build, options are:
-        None Debug Release RelWithDebInfo Profile."
-      FORCE)
-endif()
-
-# Restrict configuration types to the selected build type.
-# Note: This needs to be done before the project command
-set(CMAKE_CONFIGURATION_TYPES "${CMAKE_BUILD_TYPE}" CACHE INTERNAL "internal")
-
-# Aseprite project
-project(aseprite C CXX)
+include(CTest)
 
 # This required for KDE/Qt destop integration, which sets BUILD_SHARED_LIBS to
 # TRUE by default
@@ -153,14 +166,6 @@ endif()
 # Fix to compile gtest with VC11 (2012)
 if(MSVC_VERSION EQUAL 1700)
   add_definitions(-D_VARIADIC_MAX=10)
-endif()
-
-if(NOT WIN32 AND NOT APPLE AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -std=gnu89")
-endif()
-
-if(APPLE AND USE_SKIA_BACKEND)
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -std=c++11 -stdlib=libc++")
 endif()
 
 if(NOT USE_SHARED_CURL)
@@ -411,11 +416,12 @@ if(WITH_DESKTOP_INTEGRATION)
 endif()
 
 ######################################################################
+# Third party libraries
+
+add_subdirectory(third_party)
+
+######################################################################
 # Main ASE targets
 
 add_subdirectory(src)
 
-######################################################################
-# Third party libraries
-
-add_subdirectory(third_party)

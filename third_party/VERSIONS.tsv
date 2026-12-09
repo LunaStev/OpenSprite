@@ -1,0 +1,5 @@
+zlib	https://github.com/madler/zlib.git	v1.4	99623ef7097352da7993ba614161fd6a311e046e
+libpng	https://github.com/pnggroup/libpng.git	v1.6.59	cd952f49f95bb27154ae77dbb103032d95f6e580
+freetype2	https://gitlab.freedesktop.org/freetype/freetype.git	VER-2-15-0	37515cf56ba3349656049edbed89ffc6f6466f2d
+gtest	https://github.com/google/googletest.git	v1.18.0	063de7e9578f82b369302001269680b4b1553359
+libwebp	https://chromium.googlesource.com/webm/libwebp	v1.6.0	4fa21912338357f89e4fd51cf2368325b59e9bd9
